@@ -51,7 +51,7 @@ default = ["use-repo-assets"]
 use-repo-assets = []
 
 [dev-dependencies]
-approx = "0.5.1"
+approx = "0.7.0"
 bencher = "0.1.5"
 renderdoc = "0.12.1"
 
