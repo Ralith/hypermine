@@ -308,9 +308,8 @@ impl ChunkParams {
         // TODO: Compute what this actually is, current value is a guess! Real one must be > 0.6
         // empirically.
         const ELEVATION_MARGIN: f32 = 0.7;
-        let center_elevation = self
-            .surface
-            .distance_to_chunk(self.chunk, &na::Vector3::repeat(0.5));
+        let surface = self.surface.in_chunk(self.chunk);
+        let center_elevation = surface.distance_to(&na::Vector3::repeat(0.5));
         if center_elevation - ELEVATION_MARGIN > me_max / TERRAIN_SMOOTHNESS {
             // The whole chunk is above ground
             *voxels = VoxelData::Solid(Material::Void);
@@ -338,10 +337,11 @@ impl ChunkParams {
             // is used to calculate elev_pre_noise which is used to calculate elev.
             let elev_pre_terracing = trilerp(&self.env.max_elevations, trilerp_coords);
             let block = trilerp(&self.env.blockinesses, trilerp_coords);
-            let voxel_elevation = self.surface.distance_to_chunk(self.chunk, &center);
+            let voxel_elevation = surface.distance_to(&center);
             let strength = 0.4 / (1.0 + math::sqr(voxel_elevation));
-            let terracing_small = terracing_diff(elev_pre_terracing, block, 5.0, strength, 2.0);
-            let terracing_big = terracing_diff(elev_pre_terracing, block, 15.0, strength, -1.0);
+            let (threshold_small, threshold_big) = terracing_thresholds(block, strength);
+            let terracing_small = terracing_diff(elev_pre_terracing, 5.0, threshold_small);
+            let terracing_big = terracing_diff(elev_pre_terracing, 15.0, threshold_big);
             // Small and big terracing effects must not sum to more than 1,
             // otherwise the terracing fails to be (nonstrictly) monotonic
             // and the terrain gets trenches ringing around its cliffs.
@@ -377,22 +377,26 @@ impl ChunkParams {
 
     /// Places a road along the guiding plane.
     fn generate_road(&self, voxels: &mut VoxelData) {
-        let plane = -Plane::from(Side::B);
+        let plane = (-Plane::from(Side::B)).in_chunk(self.chunk);
+        let surface = self.surface.in_chunk(self.chunk);
+        let sinh_03 = libm::sinhf(0.3);
+        let sinh_015 = libm::sinhf(0.15);
+        let sinh_09 = libm::sinhf(0.9);
+        let sinh_0075 = libm::sinhf(0.075);
 
         for (x, y, z) in VoxelCoords::new(self.dimension) {
             let coords = na::Vector3::new(x, y, z);
             let center = voxel_center(self.dimension, coords);
-            let horizontal_distance = plane.distance_to_chunk(self.chunk, &center);
-            let elevation = self.surface.distance_to_chunk(self.chunk, &center);
+            let horizontal_mip = plane.mip_to(&center);
 
-            if horizontal_distance > 0.3 || elevation > 0.9 {
+            if horizontal_mip > sinh_03 || surface.distance_gt(&center, 0.9, sinh_09) {
                 continue;
             }
 
             let mut mat: Material = Material::Void;
 
-            if elevation < 0.075 {
-                if horizontal_distance < 0.15 {
+            if surface.distance_lt(&center, 0.075, sinh_0075) {
+                if horizontal_mip < sinh_015 {
                     // Inner
                     mat = Material::WhiteBrick;
                 } else {
@@ -413,14 +417,14 @@ impl ChunkParams {
             return;
         }
 
-        let plane = -Plane::from(Side::B);
+        let plane = (-Plane::from(Side::B)).in_chunk(self.chunk);
+        let sinh_03 = libm::sinhf(0.3);
 
         for (x, y, z) in VoxelCoords::new(self.dimension) {
             let coords = na::Vector3::new(x, y, z);
             let center = voxel_center(self.dimension, coords);
-            let horizontal_distance = plane.distance_to_chunk(self.chunk, &center);
 
-            if horizontal_distance > 0.3 {
+            if plane.mip_to(&center) > sinh_03 {
                 continue;
             }
 
@@ -667,13 +671,22 @@ fn serp<N: na::RealField + Copy>(v0: N, v1: N, t: N, threshold: N) -> N {
     }
 }
 
-/// Intended to produce a number that is added to elev_raw.
-/// block is a real number, threshold is in (0, strength) via a logistic function
-/// scale controls wavelength and amplitude. It is not 1:1 to the number of blocks in a period.
-/// strength represents extremity of terracing effect. Sensible values are in (0, 0.5).
-/// The greater the value of limiter, the stronger the bias of threshold towards 0.
-fn terracing_diff(elev_raw: f32, block: f32, scale: f32, strength: f32, limiter: f32) -> f32 {
-    let threshold: f32 = strength / (1.0 + libm::powf(2.0, limiter - block));
+/// Computes the small (`limiter = 2.0`) and big (`limiter = -1.0`) terracing thresholds from a
+/// single `exp2f(-block)` evaluation via `2^(2 - block) = 4 * 2^(-block)` and
+/// `2^(-1 - block) = 0.5 * 2^(-block)`.
+#[inline]
+fn terracing_thresholds(block: f32, strength: f32) -> (f32, f32) {
+    let exp_neg_block = libm::exp2f(-block);
+    (
+        strength / (1.0 + 4.0 * exp_neg_block),
+        strength / (1.0 + 0.5 * exp_neg_block),
+    )
+}
+
+/// Intended to produce a number that is added to `elev_raw`.
+/// `scale` controls wavelength and amplitude. It is not 1:1 to the number of blocks in a period.
+/// `threshold` is in `(0, 0.5)` and controls the width of the flat terrace shelves.
+fn terracing_diff(elev_raw: f32, scale: f32, threshold: f32) -> f32 {
     let elev_floor = libm::floorf(elev_raw / scale);
     let elev_rem = elev_raw / scale - elev_floor;
     scale * elev_floor + serp(0.0, scale, elev_rem, threshold) - elev_raw
@@ -908,5 +921,90 @@ mod test {
             let index = z as usize + y as usize * dimension + x as usize * dimension.pow(2);
             assert!(counter == index);
         }
+    }
+
+    #[test]
+    fn terracing_exp2_matches_powf() {
+        let strength = 0.35_f32;
+        for &block in &[-125.0_f32, -10.0, -2.5, 0.0, 1.25, 4.0, 20.0, 125.0] {
+            let (thresh_small, thresh_big) = terracing_thresholds(block, strength);
+            let ref_small = strength / (1.0 + libm::powf(2.0, 2.0 - block));
+            let ref_big = strength / (1.0 + libm::powf(2.0, -1.0 - block));
+            assert_abs_diff_eq!(thresh_small, ref_small, epsilon = 1.0e-6);
+            assert_abs_diff_eq!(thresh_big, ref_big, epsilon = 1.0e-6);
+
+            for &elev in &[-17.3_f32, -0.4, 0.0, 2.5, 7.2, 22.8] {
+                let actual_small = terracing_diff(elev, 5.0, thresh_small);
+                let expected_small = terracing_diff(elev, 5.0, ref_small);
+                assert_abs_diff_eq!(actual_small, expected_small, epsilon = 1.0e-5);
+
+                let actual_big = terracing_diff(elev, 15.0, thresh_big);
+                let expected_big = terracing_diff(elev, 15.0, ref_big);
+                assert_abs_diff_eq!(actual_big, expected_big, epsilon = 1.0e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn road_and_support_match_plane_thresholds() {
+        let mut graph = Graph::new(CHUNK_SIZE);
+        let cfg = WorldgenConfig::default();
+        let sky_node = graph.ensure_neighbor(NodeId::ROOT, Side::A);
+        let road_vertex = Vertex::from_sides([Side::A, Side::B, Side::C]).unwrap();
+
+        let road_params = ChunkParams::new(&mut graph, ChunkId::new(sky_node, road_vertex), &cfg);
+        assert!(road_params.is_road);
+        let mut road_voxels = VoxelData::Solid(Material::Dirt);
+        road_params.generate_road(&mut road_voxels);
+
+        let b_plane = -Plane::from(Side::B);
+        let mut saw_white = false;
+        let mut saw_grey = false;
+        let mut saw_carved_void = false;
+        let mut saw_untouched = false;
+        for (x, y, z) in VoxelCoords::new(CHUNK_SIZE) {
+            let coords = na::Vector3::new(x, y, z);
+            let center = voxel_center(CHUNK_SIZE, coords);
+            let h = b_plane.distance_to_chunk(road_vertex, &center);
+            let e = road_params.surface.distance_to_chunk(road_vertex, &center);
+            let expected = if h > 0.3 || e > 0.9 {
+                saw_untouched = true;
+                Material::Dirt
+            } else if e < 0.075 {
+                if h < 0.15 {
+                    saw_white = true;
+                    Material::WhiteBrick
+                } else {
+                    saw_grey = true;
+                    Material::GreyBrick
+                }
+            } else {
+                saw_carved_void = true;
+                Material::Void
+            };
+            assert_eq!(road_voxels.get(index(CHUNK_SIZE, coords)), expected);
+        }
+        assert!(saw_white && saw_grey && saw_carved_void && saw_untouched);
+
+        let support_params =
+            ChunkParams::new(&mut graph, ChunkId::new(NodeId::ROOT, road_vertex), &cfg);
+        assert!(support_params.is_road_support);
+        let mut support_voxels = VoxelData::Solid(Material::Void);
+        support_params.generate_road_support(&mut support_voxels);
+
+        let mut saw_plank = false;
+        for (x, y, z) in VoxelCoords::new(CHUNK_SIZE) {
+            let coords = na::Vector3::new(x, y, z);
+            let center = voxel_center(CHUNK_SIZE, coords);
+            let h = b_plane.distance_to_chunk(road_vertex, &center);
+            let expected = if h <= 0.3 && support_params.trussing_at(coords) {
+                saw_plank = true;
+                Material::WoodPlanks
+            } else {
+                Material::Void
+            };
+            assert_eq!(support_voxels.get(index(CHUNK_SIZE, coords)), expected);
+        }
+        assert!(saw_plank);
     }
 }
